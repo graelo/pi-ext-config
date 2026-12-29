@@ -6,6 +6,51 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- JSONC support through `jsonc-parser`: both `.jsonc` and `.json` files accept
+    `//` and `/* */` comments and trailing commas. Malformed input reports the
+    parser error code and text offset, then falls through to the next candidate.
+- Four config naming variants per tier, in priority order:
+    `<extension-id>/config.jsonc`, `<extension-id>/config.json`,
+    `<extension-id>.jsonc`, and `<extension-id>.json`. Project candidates
+    precede global candidates, for up to eight paths altogether.
+- Exported `CONFIG_DIR_NAME`, `CONFIG_FILENAME_JSONC`, and
+    `CONFIG_FILENAME_JSON` constants for consumers that construct config paths.
+
+### Changed
+
+- **Breaking:** config now lives in `extension-config/`, not `extensions/`:
+    project config is under `<repo-root>/.pi/extension-config/` and global
+    config is under `<agent-dir>/extension-config/`. Old locations are not read;
+    there is no backward-compatible fallback.
+- **Breaking:** the exported `CONFIG_FILENAME` constant is removed in favour of
+    `CONFIG_FILENAME_JSONC` and `CONFIG_FILENAME_JSON`.
+- Merge strategies now layer every readable candidate, including multiple
+    naming variants within one tier. `first-match` still stops at the first
+    readable file.
+
+### Migration
+
+Move each existing file manually. For a nested global config:
+
+```sh
+mkdir -p ~/.pi/agent/extension-config/pi-model-discovery
+mv ~/.pi/agent/extensions/pi-model-discovery/config.json \
+  ~/.pi/agent/extension-config/pi-model-discovery/config.json
+```
+
+For a project config, move
+`<repo-root>/.pi/extensions/<extension-id>/config.json` to
+`<repo-root>/.pi/extension-config/<extension-id>/config.json`.
+
+Either tier also accepts a flat file instead:
+`<config-tier>/extension-config/<extension-id>.json` (or `.jsonc`). Rename to
+`.jsonc` when adding comments or trailing commas, although both extensions
+accept JSONC syntax.
+
 ## [0.2.0] - 2026-08-06
 
 ### Added

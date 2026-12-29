@@ -1,10 +1,12 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
-  CONFIG_FILENAME,
+  CONFIG_DIR_NAME,
+  CONFIG_FILENAME_JSON,
+  CONFIG_FILENAME_JSONC,
   findGitRoot,
   getConfigPaths,
   loadConfig,
@@ -37,20 +39,63 @@ function makeWorktree(path: string): string {
   return path;
 }
 
-function writeProjectConfig(root: string, contents: string): string {
-  const dir = join(root, ".pi", "extensions", EXTENSION_ID);
-  mkdirSync(dir, { recursive: true });
-  const path = join(dir, CONFIG_FILENAME);
+const CONFIG_VARIANTS = [
+  "nested-jsonc",
+  "nested-json",
+  "flat-jsonc",
+  "flat-json",
+] as const;
+
+type ConfigVariant = (typeof CONFIG_VARIANTS)[number];
+
+/** All four paths in one tier, in priority order. */
+function tierPaths(baseDir: string): string[] {
+  const configDir = resolve(baseDir, CONFIG_DIR_NAME);
+  return [
+    resolve(configDir, EXTENSION_ID, CONFIG_FILENAME_JSONC),
+    resolve(configDir, EXTENSION_ID, CONFIG_FILENAME_JSON),
+    resolve(configDir, `${EXTENSION_ID}.jsonc`),
+    resolve(configDir, `${EXTENSION_ID}.json`),
+  ];
+}
+
+function variantPath(baseDir: string, variant: ConfigVariant): string {
+  const configDir = join(baseDir, CONFIG_DIR_NAME);
+  const jsonc = variant.endsWith("jsonc");
+  if (variant.startsWith("flat")) {
+    return join(configDir, `${EXTENSION_ID}.${jsonc ? "jsonc" : "json"}`);
+  }
+  return join(
+    configDir,
+    EXTENSION_ID,
+    jsonc ? CONFIG_FILENAME_JSONC : CONFIG_FILENAME_JSON,
+  );
+}
+
+function writeConfig(
+  baseDir: string,
+  contents: string,
+  variant: ConfigVariant = "nested-json",
+): string {
+  const path = variantPath(baseDir, variant);
+  mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, contents);
   return path;
 }
 
-function writeGlobalConfig(contents: string): string {
-  const dir = join(agentDir, "extensions", EXTENSION_ID);
-  mkdirSync(dir, { recursive: true });
-  const path = join(dir, CONFIG_FILENAME);
-  writeFileSync(path, contents);
-  return path;
+function writeProjectConfig(
+  root: string,
+  contents: string,
+  variant: ConfigVariant = "nested-json",
+): string {
+  return writeConfig(join(root, ".pi"), contents, variant);
+}
+
+function writeGlobalConfig(
+  contents: string,
+  variant: ConfigVariant = "nested-json",
+): string {
+  return writeConfig(agentDir, contents, variant);
 }
 
 beforeEach(() => {
@@ -93,25 +138,25 @@ describe("findGitRoot", () => {
 });
 
 describe("getConfigPaths", () => {
-  it("lists the project path before the global one", () => {
+  it("lists four project paths before four global paths", () => {
     expect(getConfigPaths(EXTENSION_ID, { cwd: repo, agentDir })).toEqual([
-      resolve(repo, ".pi", "extensions", EXTENSION_ID, CONFIG_FILENAME),
-      resolve(agentDir, "extensions", EXTENSION_ID, CONFIG_FILENAME),
+      ...tierPaths(join(repo, ".pi")),
+      ...tierPaths(agentDir),
     ]);
   });
 
-  it("omits the project path outside a repository", () => {
+  it("omits the project paths outside a repository", () => {
     const orphan = join(sandbox, "orphan");
     mkdirSync(orphan, { recursive: true });
-    expect(getConfigPaths(EXTENSION_ID, { cwd: orphan, agentDir })).toEqual([
-      resolve(agentDir, "extensions", EXTENSION_ID, CONFIG_FILENAME),
-    ]);
+    expect(getConfigPaths(EXTENSION_ID, { cwd: orphan, agentDir })).toEqual(
+      tierPaths(agentDir),
+    );
   });
 
-  it("uses only the global path when includeProject is false", () => {
+  it("uses only the global paths when includeProject is false", () => {
     expect(
       getConfigPaths(EXTENSION_ID, { cwd: repo, agentDir, includeProject: false }),
-    ).toEqual([resolve(agentDir, "extensions", EXTENSION_ID, CONFIG_FILENAME)]);
+    ).toEqual(tierPaths(agentDir));
   });
 
   it("honours PI_CODING_AGENT_DIR when no agentDir is given", () => {
@@ -119,8 +164,8 @@ describe("getConfigPaths", () => {
     process.env.PI_CODING_AGENT_DIR = agentDir;
     try {
       expect(getConfigPaths(EXTENSION_ID, { cwd: repo })).toEqual([
-        resolve(repo, ".pi", "extensions", EXTENSION_ID, CONFIG_FILENAME),
-        resolve(agentDir, "extensions", EXTENSION_ID, CONFIG_FILENAME),
+        ...tierPaths(join(repo, ".pi")),
+        ...tierPaths(agentDir),
       ]);
     } finally {
       if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
@@ -160,7 +205,7 @@ describe("loadConfig", () => {
     expect(loaded.config).toEqual(DEFAULTS);
     expect(loaded.sources).toEqual([]);
     expect(loaded.diagnostics).toEqual([]);
-    expect(loaded.candidates).toHaveLength(2);
+    expect(loaded.candidates).toHaveLength(8);
   });
 
   it("applies the winning file over the defaults", () => {
@@ -168,6 +213,132 @@ describe("loadConfig", () => {
     const loaded = loadConfig(EXTENSION_ID, DEFAULTS, { cwd: repo, agentDir });
     expect(loaded.config).toEqual({ url: "http://localhost", timeoutMs: 1000 });
     expect(loaded.sources).toEqual([global]);
+  });
+
+  it.each(CONFIG_VARIANTS)("loads a global %s file", (variant) => {
+    const global = writeGlobalConfig(JSON.stringify({ timeoutMs: 1000 }), variant);
+    const loaded = loadConfig(EXTENSION_ID, DEFAULTS, { cwd: repo, agentDir });
+    expect(loaded.config).toEqual({ url: "http://localhost", timeoutMs: 1000 });
+    expect(loaded.sources).toEqual([global]);
+  });
+
+  it("parses line and block comments in JSONC", () => {
+    writeGlobalConfig(
+      `{
+        // Line comments are allowed.
+        "url": "http://jsonc", /* Block comments are too. */
+        "timeoutMs": 1000
+      }`,
+      "nested-jsonc",
+    );
+    const loaded = loadConfig(EXTENSION_ID, DEFAULTS, { cwd: repo, agentDir });
+    expect(loaded.config).toEqual({ url: "http://jsonc", timeoutMs: 1000 });
+    expect(loaded.diagnostics).toEqual([]);
+  });
+
+  it("parses trailing commas in JSONC", () => {
+    writeGlobalConfig(
+      '{"url": "http://jsonc", "timeoutMs": 1000,}',
+      "nested-jsonc",
+    );
+    const loaded = loadConfig(EXTENSION_ID, DEFAULTS, { cwd: repo, agentDir });
+    expect(loaded.config).toEqual({ url: "http://jsonc", timeoutMs: 1000 });
+    expect(loaded.diagnostics).toEqual([]);
+  });
+
+  it("accepts JSONC syntax in .json files too", () => {
+    writeGlobalConfig(
+      '{// JSONC syntax is accepted for both extensions.\n"timeoutMs": 1000,}',
+      "nested-json",
+    );
+    const loaded = loadConfig(EXTENSION_ID, DEFAULTS, { cwd: repo, agentDir });
+    expect(loaded.config.timeoutMs).toBe(1000);
+    expect(loaded.diagnostics).toEqual([]);
+  });
+
+  it.each(["first-match", "shallow-merge", "deep-merge"] as const)(
+    "preserves __proto__ keys as own properties under %s",
+    (strategy) => {
+      interface ProtoConfig extends ExampleConfig {
+        __proto__?: { polluted: boolean };
+        nested?: { __proto__?: { nestedPolluted: boolean } };
+      }
+
+      writeGlobalConfig(
+        '{"__proto__":{"polluted":true},"nested":{"__proto__":{"nestedPolluted":true}}}',
+      );
+      const loaded = loadConfig<ProtoConfig>(EXTENSION_ID, DEFAULTS, {
+        cwd: repo,
+        agentDir,
+        strategy,
+      });
+
+      const proto = Object.getOwnPropertyDescriptor(loaded.config, "__proto__");
+      expect(proto?.value).toEqual({ polluted: true });
+      expect(Object.getPrototypeOf(loaded.config)).toBe(Object.prototype);
+
+      const nestedProto = Object.getOwnPropertyDescriptor(
+        loaded.config.nested!,
+        "__proto__",
+      );
+      expect(nestedProto?.value).toEqual({ nestedPolluted: true });
+      expect(Object.getPrototypeOf(loaded.config.nested!)).toBe(Object.prototype);
+      expect(({} as { polluted?: boolean }).polluted).toBeUndefined();
+      expect(({} as { nestedPolluted?: boolean }).nestedPolluted).toBeUndefined();
+    },
+  );
+
+  it.each([
+    ["nested-jsonc", "nested-json"],
+    ["flat-jsonc", "flat-json"],
+  ] as const)("prefers %s over %s", (jsonc, json) => {
+    writeGlobalConfig(JSON.stringify({ url: "http://json" }), json);
+    const jsoncPath = writeGlobalConfig(
+      JSON.stringify({ url: "http://jsonc" }),
+      jsonc,
+    );
+    const loaded = loadConfig(EXTENSION_ID, DEFAULTS, { cwd: repo, agentDir });
+    expect(loaded.config.url).toBe("http://jsonc");
+    expect(loaded.sources).toEqual([jsoncPath]);
+  });
+
+  it("prefers a nested file over a flat file", () => {
+    writeGlobalConfig(JSON.stringify({ url: "http://flat" }), "flat-jsonc");
+    const nested = writeGlobalConfig(
+      JSON.stringify({ url: "http://nested" }),
+      "nested-json",
+    );
+    const loaded = loadConfig(EXTENSION_ID, DEFAULTS, { cwd: repo, agentDir });
+    expect(loaded.config.url).toBe("http://nested");
+    expect(loaded.sources).toEqual([nested]);
+  });
+
+  it("reports malformed JSONC and falls through to the next candidate", () => {
+    const fallback = writeGlobalConfig(
+      JSON.stringify({ url: "http://fallback" }),
+      "nested-json",
+    );
+    writeGlobalConfig('{"url": "http://broken",,}', "nested-jsonc");
+
+    const loaded = loadConfig(EXTENSION_ID, DEFAULTS, { cwd: repo, agentDir });
+    expect(loaded.config.url).toBe("http://fallback");
+    expect(loaded.sources).toEqual([fallback]);
+    expect(loaded.diagnostics).toHaveLength(1);
+    expect(loaded.diagnostics[0]).toContain("not valid JSONC");
+  });
+
+  it("ignores config in the legacy extensions directory", () => {
+    const projectLegacy = join(repo, ".pi", "extensions", EXTENSION_ID);
+    const globalLegacy = join(agentDir, "extensions", EXTENSION_ID);
+    mkdirSync(projectLegacy, { recursive: true });
+    mkdirSync(globalLegacy, { recursive: true });
+    writeFileSync(join(projectLegacy, "config.json"), '{"url":"http://old-project"}');
+    writeFileSync(join(globalLegacy, "config.json"), '{"url":"http://old-global"}');
+
+    const loaded = loadConfig(EXTENSION_ID, DEFAULTS, { cwd: repo, agentDir });
+    expect(loaded.config).toEqual(DEFAULTS);
+    expect(loaded.sources).toEqual([]);
+    expect(loaded.diagnostics).toEqual([]);
   });
 
   it("reads the project file instead of the global one", () => {
@@ -191,7 +362,7 @@ describe("loadConfig", () => {
     });
     expect(loaded.config).toEqual({ url: "http://global", timeoutMs: 30000 });
     expect(loaded.sources).toEqual([global]);
-    expect(loaded.candidates).toEqual([global]);
+    expect(loaded.candidates).toEqual(tierPaths(agentDir));
   });
 
   it("finds the project file from a nested working directory", () => {
@@ -216,9 +387,7 @@ describe("loadConfig", () => {
   it("blames the read, not the JSON, when the path is a directory", () => {
     // EISDIR: the file is unopenable, not malformed. Saying "not valid JSON" would
     // send the user off editing something that does not exist.
-    mkdirSync(join(repo, ".pi", "extensions", EXTENSION_ID, CONFIG_FILENAME), {
-      recursive: true,
-    });
+    mkdirSync(variantPath(join(repo, ".pi"), "nested-json"), { recursive: true });
     writeGlobalConfig(JSON.stringify({ url: "http://global" }));
 
     const loaded = loadConfig(EXTENSION_ID, DEFAULTS, { cwd: repo, agentDir });
@@ -287,6 +456,34 @@ describe("loadConfig", () => {
 
 describe('loadConfig with strategy: "shallow-merge"', () => {
   const merge = { strategy: "shallow-merge" } as const;
+
+  it("layers every readable variant in priority order", () => {
+    const flatJson = writeGlobalConfig(
+      JSON.stringify({ url: "http://flat-json", timeoutMs: 1 }),
+      "flat-json",
+    );
+    const flatJsonc = writeGlobalConfig(
+      JSON.stringify({ url: "http://flat-jsonc" }),
+      "flat-jsonc",
+    );
+    const nestedJson = writeGlobalConfig(
+      JSON.stringify({ timeoutMs: 2 }),
+      "nested-json",
+    );
+    const nestedJsonc = writeGlobalConfig(
+      JSON.stringify({ url: "http://nested-jsonc" }),
+      "nested-jsonc",
+    );
+
+    const loaded = loadConfig(EXTENSION_ID, DEFAULTS, {
+      cwd: repo,
+      agentDir,
+      includeProject: false,
+      ...merge,
+    });
+    expect(loaded.config).toEqual({ url: "http://nested-jsonc", timeoutMs: 2 });
+    expect(loaded.sources).toEqual([flatJson, flatJsonc, nestedJson, nestedJsonc]);
+  });
 
   it("layers the project file over the global one", () => {
     const global = writeGlobalConfig(

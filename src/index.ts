@@ -1,25 +1,38 @@
 /**
  * Shared config-file resolution for pi extensions.
  *
- * Every extension looks for `config.json` in the same two places, in this order:
+ * Every extension looks in the same two config tiers, in this order:
  *
- *  1. Project: `<repo-root>/.pi/extensions/<extension-id>/config.json`
- *  2. Global:  `<agent-dir>/extensions/<extension-id>/config.json`
+ *  1. Project: `<repo-root>/.pi/extension-config/`
+ *  2. Global:  `<agent-dir>/extension-config/`
  *
- * What happens when both exist is the extension author's call, via `strategy`:
- * `"first-match"` reads only the project file, while `"shallow-merge"` and
- * `"deep-merge"` layer it over the global one — the first key by top-level key, the
- * second recursively. Defaults always sit underneath whatever is read.
+ * Each tier supports nested `<extension-id>/config.jsonc` and `config.json` files,
+ * plus flat `<extension-id>.jsonc` and `<extension-id>.json` files. JSONC comments
+ * and trailing commas are accepted. What happens when several files exist is the
+ * extension author's call, via `strategy`: `"first-match"` reads only the
+ * highest-priority readable file, while `"shallow-merge"` and `"deep-merge"` layer
+ * every readable file over lower-priority ones. Defaults always sit underneath
+ * whatever is read.
  */
 
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import {
+  getNodeValue,
+  parseTree,
+  printParseErrorCode,
+  type ParseError,
+} from "jsonc-parser";
 
 /** Directory holding per-extension config inside a repository. */
 const PROJECT_CONFIG_DIR = ".pi";
 
-export const CONFIG_FILENAME = "config.json";
+/** Directory holding per-extension config in each config tier. */
+export const CONFIG_DIR_NAME = "extension-config";
+
+export const CONFIG_FILENAME_JSONC = "config.jsonc";
+export const CONFIG_FILENAME_JSON = "config.json";
 
 /**
  * Find the root of the git repository containing `startPath`.
@@ -59,9 +72,10 @@ export interface ConfigLocationOptions {
 /**
  * Candidate config paths in priority order, whether or not they exist.
  *
- * The project path is omitted entirely when `cwd` is not inside a git repository —
- * a bare `./.pi/extensions/...` relative to wherever the agent happens to have been
- * started is not something anyone means to configure.
+ * Each tier contributes four paths, in priority order: nested JSONC, nested JSON,
+ * flat JSONC, then flat JSON. The project tier is omitted entirely when `cwd` is not
+ * inside a git repository — a bare `./.pi/extension-config/...` relative to wherever
+ * the agent happens to have been started is not something anyone means to configure.
  */
 export function getConfigPaths(
   extensionId: string,
@@ -72,23 +86,32 @@ export function getConfigPaths(
   if (options.includeProject !== false) {
     const gitRoot = findGitRoot(options.cwd ?? process.cwd());
     if (gitRoot) {
-      paths.push(
-        resolve(gitRoot, PROJECT_CONFIG_DIR, "extensions", extensionId, CONFIG_FILENAME),
-      );
+      paths.push(...getTierConfigPaths(resolve(gitRoot, PROJECT_CONFIG_DIR), extensionId));
     }
   }
 
   const agentDir = options.agentDir ?? getAgentDir();
-  paths.push(resolve(agentDir, "extensions", extensionId, CONFIG_FILENAME));
+  paths.push(...getTierConfigPaths(agentDir, extensionId));
 
   return paths;
 }
 
+/** Candidate paths within one project or global tier, highest priority first. */
+function getTierConfigPaths(baseDir: string, extensionId: string): string[] {
+  const configDir = resolve(baseDir, CONFIG_DIR_NAME);
+  return [
+    resolve(configDir, extensionId, CONFIG_FILENAME_JSONC),
+    resolve(configDir, extensionId, CONFIG_FILENAME_JSON),
+    resolve(configDir, `${extensionId}.jsonc`),
+    resolve(configDir, `${extensionId}.json`),
+  ];
+}
+
 /**
- * The config file that would be read, or `null` when none of the candidates exist.
+ * The highest-priority candidate that exists, or `null` when none do.
  *
- * This only checks for existence; a file that exists but holds malformed JSON is still
- * returned. Use {@link loadConfig} to actually read one.
+ * This only checks for existence; a file that exists but holds malformed JSON/JSONC is
+ * still returned. Use {@link loadConfig} to actually read and validate one.
  */
 export function resolveConfigPath(
   extensionId: string,
@@ -100,13 +123,14 @@ export function resolveConfigPath(
 /**
  * How to combine config files when more than one exists.
  *
- * - `"first-match"` (the default) reads only the highest-priority file. A project
- *   config replaces the global one, so it has to be complete. Which file is in
+ * - `"first-match"` (the default) reads only the highest-priority readable file. It
+ *   replaces every lower-priority file, so it has to be complete. Which file is in
  *   effect is always obvious.
- * - `"shallow-merge"` layers higher-priority files over lower ones by top-level key,
- *   so a project config can override one setting and inherit the rest. A nested
- *   object in a project file replaces its global counterpart wholesale rather than
- *   being merged into it — which is what you want when its keys travel together.
+ * - `"shallow-merge"` layers every readable file over lower-priority ones by
+ *   top-level key, so a higher-priority config can override one setting and inherit
+ *   the rest. A nested object replaces its lower-priority counterpart wholesale
+ *   rather than being merged into it — which is what you want when its keys travel
+ *   together.
  * - `"deep-merge"` layers files recursively, so nested objects are merged key by
  *   key at every level. Arrays are still replaced wholesale — they are rarely
  *   intended to be concatenated.
@@ -138,8 +162,8 @@ export interface LoadedConfig<T> {
 /**
  * Read config from disk, applied over `defaults`.
  *
- * A file that exists but holds malformed JSON (or a non-object) is reported in
- * `diagnostics` and skipped, falling through to the next location: a stray project
+ * A file that exists but holds malformed JSON/JSONC (or a non-object) is reported in
+ * `diagnostics` and skipped, falling through to the next candidate: a stray project
  * config should not strand an extension with no configuration at all.
  *
  * The returned config shares nothing with `defaults`, so mutating it is safe even
@@ -147,7 +171,7 @@ export interface LoadedConfig<T> {
  * `structuredClone`, so `defaults` must be structured-cloneable: JSON-shaped values
  * plus `Date`, `Map`, `Set` and friends. A function in there throws, and a class
  * instance comes back as a plain object with its prototype gone — neither belongs in
- * something that mirrors a `config.json`.
+ * something that mirrors a `config.jsonc` or `config.json`.
  */
 export function loadConfig<T extends object>(
   extensionId: string,
@@ -204,11 +228,12 @@ function deepMerge<T extends object>(base: T, overlay: Partial<T>): T {
   const result = { ...base } as Record<string, unknown>;
 
   for (const [key, overlayVal] of Object.entries(overlay)) {
-    const baseVal = result[key];
-    result[key] =
+    const baseVal = Object.hasOwn(result, key) ? result[key] : undefined;
+    const value =
       isPlainObject(baseVal) && isPlainObject(overlayVal)
         ? deepMerge(baseVal, overlayVal)
         : overlayVal;
+    setOwnProperty(result, key, value);
   }
 
   return result as T;
@@ -232,8 +257,9 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  * note to `diagnostics` in the latter case.
  *
  * Reading and parsing are deliberately separate: a file pi cannot open is a different
- * problem from one holding bad JSON, and the diagnostic is all the caller has to go
- * on. Blaming the JSON for an `EACCES` sends the user off editing a healthy file.
+ * problem from one holding bad JSON/JSONC, and the diagnostic is all the caller has to
+ * go on. Blaming the JSON for an `EACCES` sends the user off editing a healthy file.
+ * Both file extensions use the JSONC parser, which accepts comments and trailing commas.
  */
 function readConfigFile<T extends object>(
   path: string,
@@ -252,14 +278,19 @@ function readConfigFile<T extends object>(
     return null;
   }
 
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(contents);
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
-    diagnostics.push(`${path} is not valid JSON (${reason}); ignoring it.`);
+  const errors: ParseError[] = [];
+  const tree = parseTree(contents, errors, { allowTrailingComma: true });
+  if (errors.length > 0) {
+    const { error, offset } = errors[0];
+    const reason = `${printParseErrorCode(error)} at offset ${offset}`;
+    diagnostics.push(`${path} is not valid JSONC (${reason}); ignoring it.`);
     return null;
   }
+
+  // parse() assigns through Object.prototype.__proto__ and silently loses that own
+  // key. getNodeValue() uses null-prototype objects instead; normalize them back to
+  // ordinary objects without invoking setters so valid JSON keeps its exact keys.
+  const parsed: unknown = tree ? normalizeJsonValue(getNodeValue(tree)) : undefined;
 
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
     diagnostics.push(`${path} must hold a JSON object; ignoring it.`);
@@ -267,4 +298,30 @@ function readConfigFile<T extends object>(
   }
 
   return parsed as Partial<T>;
+}
+
+/** Normalize parser objects while preserving keys such as `__proto__` as own properties. */
+function normalizeJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(normalizeJsonValue);
+  if (value === null || typeof value !== "object") return value;
+
+  const normalized: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(value)) {
+    setOwnProperty(normalized, key, normalizeJsonValue(child));
+  }
+  return normalized;
+}
+
+/** Define an own property without triggering Object.prototype.__proto__. */
+function setOwnProperty(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
 }
