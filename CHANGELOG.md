@@ -31,6 +31,9 @@ and this project adheres to
 - Merge strategies now layer every readable candidate, including multiple
     naming variants within one tier. `first-match` still stops at the first
     readable file.
+- Updated `@earendil-works/pi-coding-agent` to `^1.12.0`, `vitest` to
+    `^4.1.12`, and `@types/node` to `^22.20.8`; refreshed transitive
+    dependencies and resolved all 12 reported vulnerabilities.
 
 ### Migration
 
